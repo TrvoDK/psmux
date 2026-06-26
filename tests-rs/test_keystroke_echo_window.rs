@@ -42,7 +42,7 @@ fn window_outlasts_a_pwsh_echo() {
 fn key_echo_window_beats_dump_in_flight() {
     for elapsed in [0u128, 5, 16, 20, 30, 45, 59] {
         assert_eq!(
-            input_poll_ms(false, false, Some(elapsed), true, true, true, 0),
+            input_poll_ms(false, false, Some(elapsed), true, true, true, 0, false),
             1,
             "a key sent {elapsed}ms ago must still poll at 1ms"
         );
@@ -54,24 +54,24 @@ fn key_echo_window_beats_dump_in_flight() {
 #[test]
 fn expired_window_falls_back_to_the_coarse_arms() {
     let expired = Some(KEY_ECHO_WINDOW_MS + 1);
-    assert_eq!(input_poll_ms(false, false, expired, true, false, true, 0), 5);
-    assert_eq!(input_poll_ms(false, false, expired, false, true, true, 0), 0);
-    assert_eq!(input_poll_ms(false, false, expired, false, false, true, 0), 10);
-    assert_eq!(input_poll_ms(false, false, expired, false, false, true, 4), 6);
-    assert_eq!(input_poll_ms(false, false, expired, false, false, false, 0), 16);
-    assert_eq!(input_poll_ms(false, false, None, false, false, false, 0), 16);
+    assert_eq!(input_poll_ms(false, false, expired, true, false, true, 0, false), 5);
+    assert_eq!(input_poll_ms(false, false, expired, false, true, true, 0, false), 0);
+    assert_eq!(input_poll_ms(false, false, expired, false, false, true, 0, false), 10);
+    assert_eq!(input_poll_ms(false, false, expired, false, false, true, 4, false), 6);
+    assert_eq!(input_poll_ms(false, false, expired, false, false, false, 0, false), 16);
+    assert_eq!(input_poll_ms(false, false, None, false, false, false, 0, false), 16);
 }
 
 /// Arms above the echo window keep their priority.
 #[test]
 fn pending_paste_and_a_fresh_frame_still_win() {
-    assert_eq!(input_poll_ms(true, false, None, true, false, true, 0), 1);
-    assert_eq!(input_poll_ms(false, true, Some(0), true, false, true, 0), 0);
+    assert_eq!(input_poll_ms(true, false, None, true, false, true, 0, false), 1);
+    assert_eq!(input_poll_ms(false, true, Some(0), true, false, true, 0, false), 0);
 }
 
 /// `typing_active` never yields a negative interval when a dump is overdue.
 #[test]
 fn typing_arm_saturates() {
     let expired = Some(KEY_ECHO_WINDOW_MS + 1);
-    assert_eq!(input_poll_ms(false, false, expired, false, false, true, 50), 0);
+    assert_eq!(input_poll_ms(false, false, expired, false, false, true, 50, false), 0);
 }

@@ -3069,6 +3069,15 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
         #[cfg(not(windows))]
         let paste_pend_active = false;
 
+        // A static client overlay (chooser/prompt) repaints on every poll tick
+        // (the render loop force-paints while an overlay is open), so a 16ms idle
+        // cadence floods the terminal with ~60fps cursor-churn even when nothing
+        // changed — the picker nav-lag. Relax the idle cadence for these overlays
+        // (see input_poll_ms). Clock + server-side popups are excluded — they must
+        // keep ticking every frame.
+        let overlay_idle_active = tree_chooser || session_chooser || buffer_chooser
+            || command_input || renaming || pane_renaming || keys_viewer
+            || confirm_cmd.is_some();
         let poll_ms = input_poll_ms(
             paste_pend_active,
             got_frame,
@@ -3077,6 +3086,7 @@ pub fn run_remote(terminal: &mut Terminal<crate::platform::PsmuxBackend>, input:
             force_dump,
             typing_active,
             since_dump,
+            overlay_idle_active,
         );
 
         cmd_batch.clear();
@@ -8305,6 +8315,7 @@ pub(crate) fn input_poll_ms(
     force_dump: bool,
     typing_active: bool,
     since_dump: u64,
+    overlay_idle_active: bool,
 ) -> u64 {
     if paste_pend_active {
         1
@@ -8320,6 +8331,14 @@ pub(crate) fn input_poll_ms(
         // Rate-limit to ~100fps when typing. 10ms is notably shorter than
         // ConPTY's ~16ms render interval, avoiding systematic alignment delays.
         10u64.saturating_sub(since_dump)
+    } else if overlay_idle_active {
+        // Idle static overlay (chooser/prompt): the render loop force-paints it
+        // on every tick, so 16ms floods the terminal with ~60fps cursor
+        // hide/show churn — the picker nav-lag. Relax to ~1/4 the preview TTL:
+        // the flood stops and the inline live preview still refreshes within
+        // PREVIEW_TTL/4 of its cache TTL. Higher-priority states above are
+        // unchanged, so latency-sensitive paths never see this arm.
+        (crate::preview::PREVIEW_TTL.as_millis() as u64) / 4
     } else {
         // The server pushes frames proactively, so 16ms (~60fps) still renders
         // a pushed frame within one vsync, at negligible CPU.
@@ -8398,3 +8417,7 @@ mod test_prefix_dot_move_window;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue658_idle_dump_floor.rs"]
 mod test_issue658_idle_dump_floor;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_idle_poll_cadence.rs"]
+mod test_idle_poll_cadence;
