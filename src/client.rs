@@ -19,6 +19,56 @@ use crate::debug_log::{client_log, client_log_enabled, input_log, input_log_enab
 use crate::layout::RowRunsJson;
 use crate::tree::split_with_gaps;
 
+/// Idle poll cadence (ms) for the client loop's `input.read_timeout`.
+///
+/// Returns the timeout the main loop waits for the next input event. A key
+/// press always returns immediately regardless of this value, so a larger
+/// cadence never adds keypress latency — it only governs how often the loop
+/// wakes to repaint when *no* input arrives.
+///
+/// `overlay_idle_active` is true when a static client overlay (a chooser or
+/// prompt) is open. Such overlays repaint on every poll tick (the render loop
+/// force-paints while an overlay is up), so a 16ms cadence floods the terminal
+/// with a ~60fps cursor hide/show churn even when nothing changed — this is the
+/// picker nav-lag. Relaxing the idle cadence for those overlays to ~1/4 the
+/// preview TTL cuts the flood ~95% while the inline live preview still refreshes
+/// within ~PREVIEW_TTL/4 of its cache TTL. The clock and server-side popups are
+/// intentionally NOT included by the caller (they must keep ticking every
+/// frame). Higher-priority states (pending paste, an in-hand/expected frame,
+/// active typing) take precedence so latency-sensitive paths are unchanged.
+fn idle_poll_ms(
+    paste_pend_active: bool,
+    got_frame: bool,
+    dump_in_flight: bool,
+    force_dump: bool,
+    typing_active: bool,
+    since_dump: u64,
+    overlay_idle_active: bool,
+) -> u64 {
+    if paste_pend_active {
+        // Fast poll when paste chars are pending (need timely detection).
+        1
+    } else if got_frame {
+        0
+    } else if dump_in_flight {
+        5
+    } else if force_dump {
+        0
+    } else if typing_active {
+        // Rate-limit to ~100fps (10ms) when typing. 10ms is notably shorter
+        // than ConPTY's ~16ms render interval, avoiding alignment delays.
+        10u64.saturating_sub(since_dump)
+    } else if overlay_idle_active {
+        // Idle static overlay: relax to ~1/4 the preview TTL so the ~60fps
+        // cursor-churn flood stops while the live preview stays fresh.
+        (crate::preview::PREVIEW_TTL.as_millis() as u64) / 4
+    } else {
+        // Server pushes frames proactively via auto-push — no idle polling
+        // needed. 16ms (~60fps) renders pushed frames within one vsync.
+        16
+    }
+}
+
 /// Extract the actual command from a confirm-before argument string.
 /// Handles: `confirm-before -p 'prompt text' kill-pane`
 /// Returns the command to execute after confirmation (e.g. "kill-pane").
@@ -1818,27 +1868,19 @@ pub fn run_remote(terminal: &mut Terminal<CrosstermBackend<crate::platform::Psmu
         #[cfg(not(windows))]
         let paste_pend_active = false;
 
-        let poll_ms = if paste_pend_active { 1 }
-            else if got_frame { 0 }
-            else if dump_in_flight { 5 }
-            else if force_dump { 0 }
-            else if typing_active {
-                // Rate-limit to ~100fps (10ms) when typing.  The snapshot-
-                // based serialisation in dump_layout_json_fast now holds
-                // the parser mutex for only ~1ms (cell snapshot), so
-                // polling at 10ms no longer starves the ConPTY reader
-                // thread.  10ms is notably shorter than ConPTY's ~16ms
-                // render interval, avoiding systematic alignment delays.
-                let remaining = 10u64.saturating_sub(since_dump);
-                remaining
-            }
-            else {
-                // Server pushes frames proactively via auto-push —
-                // no need for fast idle polling.  16ms (~60fps) ensures
-                // pushed frames render within one vsync while using
-                // negligible CPU (vs 50ms poll + dump-state roundtrip).
-                16
-            };
+        // A static client overlay (chooser/prompt) repaints on every poll tick
+        // (the render loop force-paints while an overlay is open), so a 16ms idle
+        // cadence floods the terminal with ~60fps cursor-churn even when nothing
+        // changed — the picker nav-lag. Relax the idle cadence for these overlays
+        // (see idle_poll_ms). Clock + server-side popups are excluded — they must
+        // keep ticking every frame.
+        let overlay_idle_active = tree_chooser || session_chooser || buffer_chooser
+            || command_input || renaming || pane_renaming || keys_viewer
+            || confirm_cmd.is_some();
+        let poll_ms = idle_poll_ms(
+            paste_pend_active, got_frame, dump_in_flight, force_dump,
+            typing_active, since_dump, overlay_idle_active,
+        );
 
         cmd_batch.clear();
 
@@ -6041,3 +6083,7 @@ mod test_issue345_command_prompt_utf8;
 #[cfg(test)]
 #[path = "../tests-rs/test_issue361_osc8_overlay.rs"]
 mod test_issue361_osc8_overlay;
+
+#[cfg(test)]
+#[path = "../tests-rs/test_idle_poll_cadence.rs"]
+mod test_idle_poll_cadence;
